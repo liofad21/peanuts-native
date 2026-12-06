@@ -157,7 +157,7 @@ jobs:
           mkdir -p /tmp/h /tmp/pack
           echo "NDK: $ANDROID_NDK_HOME"
           test -d "$ANDROID_NDK_HOME" || { echo "NDK missing"; exit 1; }
-          zsh android/ondevice/build.sh /tmp/pack all
+          zsh peanuts/scripts/ondevice-stage.sh /tmp/pack all
           du -sh /tmp/pack/stage
           df -h /
 
