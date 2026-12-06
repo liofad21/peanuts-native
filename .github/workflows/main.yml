@@ -1,29 +1,35 @@
-# Builds Peanuts Native (package dev.nxnative.android.peanuts) from a fork of this repository on a
-# GitHub-hosted Ubuntu runner and uploads the APK as a downloadable artifact.
+# Builds Peanuts Native from a fork of this repository on a GitHub-hosted Ubuntu runner
+# and uploads the APK as a downloadable artifact.
 #
-# Run it from the fork's Actions tab: Actions -> "Build Peanuts APK" -> Run workflow -> Run workflow.
+# Run it from the fork's Actions tab: Actions -> "Build Peanuts APK" -> Run workflow.
 #
-# It uses the repository's own build: android/app/build.gradle's `apk` task (which depends on assembleRelease).
-# That build type is debuggable and signed with the DEBUG key unless -PnxRelease=true (which needs the release
-# key in the environment), so the artifact will NOT install over the official app: uninstall it first.
+# v3 notes:
+#  - v1 died because the cleanup deleted parts of the Android SDK; v2 removed that.
+#  - v3 pins the NDK in the stage step's own env (the image presets ANDROID_NDK_HOME to 27.3),
+#    forces CMake 3.22.1 by removing the newer ones, uses an explicit sdkmanager path,
+#    and gives the stage build its own HOME so the script's grep -qaF "$HOME" guards cannot trip.
+#  - First run it once with pack_engine = fake. That takes minutes and proves SDK/gradle/NDK/
+#    artifact upload end to end before the long build.
+#  - If the .NET NativeAOT translator step fails on Linux, switch runs-on to macos-14 (public repo,
+#    free minutes) and drop the apt steps; every script in android/ondevice is native there.
 name: Build Peanuts APK
 
 on:
   workflow_dispatch:
     inputs:
       nx_games:
-        description: 'Title IDs to include, comma separated (01004A4010FEA000 = Bayonetta 3). One game = far smaller and faster build.'
+        description: 'Title IDs to include, comma separated (01004A4010FEA000 = Bayonetta 3).'
         default: '01004A4010FEA000'
         required: true
       app_suffix:
-        description: 'Package id suffix. peanuts = the official package id (uninstall the official app first); any other value installs beside it.'
+        description: 'Package id suffix. peanuts = official package id (uninstall the official app first); anything else installs beside it.'
         default: 'peanuts'
         required: true
       pack_engine:
-        description: 'real = the on-device packer, needed to actually build a game in the app. fake = simulated packer: fast, cannot build a game.'
+        description: 'real = the on-device packer (needed to build a game in the app). fake = fast diagnostic build.'
         type: choice
         options: ['real', 'fake']
-        default: 'real'
+        default: 'fake'
 
 permissions:
   contents: read
@@ -49,15 +55,13 @@ jobs:
     timeout-minutes: 240
 
     steps:
-      # An Android SDK + NDK + NativeAOT build does not fit in the ~14 GB the runner image leaves free.
-      # This drops preinstalled pieces we replace anyway (the runner's NDKs, emulator and system images,
-      # the old .NET, the tool cache) and frees a large part of the disk. It keeps cmdline-tools.
+      # Free space WITHOUT deleting Android SDK folders: that broke sdkmanager's package index
+      # in v1 and every install after it failed.
       - name: Free disk space
         run: |
           df -h /
-          sudo rm -rf /usr/local/lib/android/sdk/ndk /usr/local/lib/android/sdk/emulator \
-                      /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/sources \
-                      /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android/sdk/system-images 2>/dev/null || true
           sudo docker image prune -af 2>/dev/null || true
           sudo apt-get clean
           df -h /
@@ -66,7 +70,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # The log then shows which tree this APK came from.
       - name: Source under test
         run: |
           echo "commit: $(git rev-parse HEAD)"
@@ -80,59 +83,78 @@ jobs:
       - name: Host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zsh ninja-build cmake build-essential unzip
+          sudo apt-get install -y --no-install-recommends \
+            zsh ninja-build cmake build-essential unzip patch git libdigest-sha-perl
 
-      # JDK 21: android/README.md and peanuts/docs/NEW-GAME.md ask for JDK 17 or 21 (Gradle wrapper 8.14.3
-      # does not run on JDK 27).
+      # Before the expensive steps, so a path or permission problem shows up in two minutes.
+      - name: Preflight
+        run: |
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-unset}"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-unset}"
+          command -v sdkmanager || true
+          ls "${ANDROID_SDK_ROOT}/cmdline-tools" 2>/dev/null || true
+          java -version 2>&1 | head -2 || true
+          cmake --version | head -1 || true
+          zsh --version || true
+          for t in shasum patch ninja git; do printf '%s: ' "$t"; command -v "$t" || echo MISSING; done
+          df -h /
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      # The translator (dm/gfx/tools/dmsh_xlate_android) is .NET 10 NativeAOT. Only the real packer needs it.
       - if: inputs.pack_engine == 'real'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
 
-      - uses: android-actions/setup-android@v3
-
       - name: Android SDK, build-tools, NDK, CMake
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install \
+          set -euo pipefail
+          sudo chown -R "$(id -un)" "$ANDROID_SDK_ROOT" || true
+          SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
+          echo "using $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-${ANDROID_PLATFORM}" \
             "build-tools;${BUILD_TOOLS}" \
             "ndk;${NDK_VERSION}" \
             "cmake;${SDK_CMAKE}"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
-          # build.gradle reads sdk.dir from local.properties (a git-ignored file); write it where both the
-          # root project and android/app can see it.
+          # AGP takes the highest CMake it finds; drop the newer ones so 3.22.1 is used.
+          sudo rm -rf "$ANDROID_SDK_ROOT"/cmake/3.31.5 "$ANDROID_SDK_ROOT"/cmake/4.1.2 || true
+          ls "$ANDROID_SDK_ROOT/cmake" || true
           echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
           echo "sdk.dir=$ANDROID_SDK_ROOT" > android/app/local.properties
           df -h /
 
-      # android/ondevice/build.sh makes the on-device packer's native side: the Python home, libnxpack.so,
-      # the .NET translator, SPIRV-Tools. -PnxPackStage needs its stage/ dir; without a stage, or with
-      # -PnxPackEngine=fake, gradle refuses to build an APK.
       - name: Build the on-device packer stage
         if: inputs.pack_engine == 'real'
+        env:
+          ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          ANDROID_NDK: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          HOME: /tmp/h
+          DOTNET_CLI_HOME: /tmp/h
+          NUGET_PACKAGES: /tmp/h/nuget
         run: |
-          zsh android/ondevice/build.sh "$RUNNER_TEMP/pack" all
-          du -sh "$RUNNER_TEMP/pack/stage"
+          set -euo pipefail
+          mkdir -p /tmp/h /tmp/pack
+          echo "NDK: $ANDROID_NDK_HOME"
+          test -d "$ANDROID_NDK_HOME" || { echo "NDK missing"; exit 1; }
+          zsh android/ondevice/build.sh /tmp/pack all
+          du -sh /tmp/pack/stage
           df -h /
 
       - name: Build the APK
         working-directory: android/app
-        env:
-          NX_PACK_STAGE: ${{ runner.temp }}/pack/stage
         run: |
+          set -euo pipefail
           chmod +x gradlew
           ARGS=(-PnxApp="${{ inputs.app_suffix }}" -PnxGames="${{ inputs.nx_games }}")
           if [ "${{ inputs.pack_engine }}" = "real" ]; then
-            ARGS+=(-PnxPackStage="$RUNNER_TEMP/pack/stage")
+            ARGS+=(-PnxPackStage="/tmp/pack/stage")
           else
             ARGS+=(-PnxPackEngine=fake)
           fi
@@ -143,14 +165,14 @@ jobs:
       - name: Check the APK
         run: |
           APK="$(ls android/app/out/*.apk | head -1)"
-          "$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS}/apksigner" verify --print-certs "$APK" > "$RUNNER_TEMP/certs.txt" 2>&1 || true
-          head -20 "$RUNNER_TEMP/certs.txt"
+          "$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS}/apksigner" verify --print-certs "$APK" > /tmp/certs.txt 2>&1 || true
+          head -20 /tmp/certs.txt
           {
             echo "### APK"
             echo '```'
             ls -lh "$APK"
             sha256sum "$APK"
-            head -8 "$RUNNER_TEMP/certs.txt"
+            head -8 /tmp/certs.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
