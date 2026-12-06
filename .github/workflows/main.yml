@@ -3,6 +3,9 @@
 #
 # Run it from the fork's Actions tab: Actions -> "Build Peanuts APK" -> Run workflow.
 #
+# v4: the gradle apk task output is unsigned, so the job now zipaligns and signs it with a
+# generated test key before uploading. Unsigned APKs install with "package appears to be invalid".
+#
 # v3 notes:
 #  - v1 died because the cleanup deleted parts of the Android SDK; v2 removed that.
 #  - v3 pins the NDK in the stage step's own env (the image presets ANDROID_NDK_HOME to 27.3),
@@ -162,9 +165,24 @@ jobs:
           ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx6g "${ARGS[@]}" apk
           ls -la out/
 
+      # The gradle `apk` task produces an UNSIGNED apk (no META-INF signature entries at all),
+      # which Android refuses with "package appears to be invalid". Sign it here.
+      - name: Sign the APK
+        run: |
+          set -euo pipefail
+          APK="$(ls android/app/out/*.apk | head -1)"
+          BT="$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS}"
+          keytool -genkeypair -v -keystore /tmp/test.keystore -storepass android -keypass android \
+            -alias peanutstest -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Peanuts Test"
+          "$BT/zipalign" -f -p 4 "$APK" /tmp/aligned.apk
+          "$BT/apksigner" sign --ks /tmp/test.keystore --ks-pass pass:android --key-pass pass:android \
+            --ks-key-alias peanutstest --out android/app/out/nxnative-android-signed.apk /tmp/aligned.apk
+          "$BT/apksigner" verify --print-certs android/app/out/nxnative-android-signed.apk
+          rm -f "$APK"
+
       - name: Check the APK
         run: |
-          APK="$(ls android/app/out/*.apk | head -1)"
+          APK="$(ls android/app/out/*signed*.apk | head -1)"
           "$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS}/apksigner" verify --print-certs "$APK" > /tmp/certs.txt 2>&1 || true
           head -20 /tmp/certs.txt
           {
@@ -179,7 +197,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: peanuts-apk
-          path: android/app/out/*.apk
+          path: android/app/out/*signed*.apk
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
