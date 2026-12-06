@@ -1742,6 +1742,18 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     all[nr++] = m->dir;
     char *save = NULL;
     for (char *root = strtok_r(roots, ":", &save); root && nr < 65; root = strtok_r(NULL, ":", &save)) all[nr++] = root;
+    int64_t dk = m->img ? img_find(m->img, rest) : -1;
+    // PEANUTS: the base's names first and the mods' folders' after, so a game that registers the names it reads in
+    // listing order (last wins, as Bayonetta 3 does) ends up with the mod's archive, the same order yuzu/Eden hand it
+    if (dk >= 0 && !m->img->e[dk].type)   // the image's own entries of this directory, before the overlay folders'
+        for (uint64_t j = 0; j < m->img->e[dk].b; j++) {
+            const img_ent *c = &m->img->e[m->img->e[dk].a + j]; size_t l = c->nlen < 0x300 ? c->nlen : 0x300;
+            memcpy(guest, m->img->names + c->name, l); guest[l] = 0;
+            int dup = 0; for (size_t i = 0; i < nn; i++) if (!strcmp(names[i], guest)) { dup = 1; break; }
+            if (dup) continue;
+            if (nn == cap && !(names = realloc(names, (cap *= 2) * sizeof *names))) die("rom overlay directory snapshot allocation failed");
+            strlcpy(names[nn++], guest, sizeof names[0]);
+        }
     for (int ri = nr - 1; ri >= 0; ri--) {
         if (!root_path(all[ri], rest, parent, 1024)) continue;
         DIR *x = opendir(parent); if (!x) continue;   // an image base is no folder: its names are added below
@@ -1756,16 +1768,6 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
         }
         closedir(x);
     }
-    size_t nov = nn; int64_t dk = m->img ? img_find(m->img, rest) : -1;
-    if (dk >= 0 && !m->img->e[dk].type)   // the image's own entries of this directory, after the overlay folders' (only those can repeat a name)
-        for (uint64_t j = 0; j < m->img->e[dk].b; j++) {
-            const img_ent *c = &m->img->e[m->img->e[dk].a + j]; size_t l = c->nlen < 0x300 ? c->nlen : 0x300;
-            memcpy(guest, m->img->names + c->name, l); guest[l] = 0;
-            int dup = 0; for (size_t i = 0; i < nov; i++) if (!strcmp(names[i], guest)) { dup = 1; break; }
-            if (dup) continue;
-            if (nn == cap && !(names = realloc(names, (cap *= 2) * sizeof *names))) die("rom overlay directory snapshot allocation failed");
-            strlcpy(names[nn++], guest, sizeof names[0]);
-        }
     h->snap = calloc(nn ? nn : 1, sizeof *h->snap); h->nsnap = (int64_t)nn;
     if (!h->snap) die("rom overlay directory snapshot allocation failed");
     for (size_t j = 0; j < nn; j++) {
