@@ -3,6 +3,13 @@
 #
 # Run it from the fork's Actions tab: Actions -> "Build Peanuts APK" -> Run workflow.
 #
+# v6: adds an app_id_suffix input passed as -PnxAppId, so the build gets its own package id
+# (dev.nxnative.android.<suffix>) and can install beside the official app instead of colliding with it.
+# Note: the APK file is still named nxnative-android-peanuts.apk whatever the id.
+#
+# v5: retries the gradle build up to 4 times, because Maven Central and plugins.gradle.org
+# rate-limit GitHub runner IPs with HTTP 429 ("Could not GET ... 429") and kill resolution.
+#
 # v4: the gradle apk task output is unsigned, so the job now zipaligns and signs it with a
 # generated test key before uploading. Unsigned APKs install with "package appears to be invalid".
 #
@@ -25,9 +32,13 @@ on:
         default: '01004A4010FEA000'
         required: true
       app_suffix:
-        description: 'Package id suffix. peanuts = official package id (uninstall the official app first); anything else installs beside it.'
+        description: 'App flavour. Leave as peanuts - it selects the Peanuts build (importer + icon). Changing it strips Peanuts-only parts.'
         default: 'peanuts'
         required: true
+      app_id_suffix:
+        description: 'Package id suffix: makes dev.nxnative.android.<suffix> so it installs BESIDE the official app. Lower-case letters and digits, e.g. peanutstest. Empty = same id as the official app (will not install over it).'
+        default: 'peanutstest'
+        required: false
       pack_engine:
         description: 'real = the on-device packer (needed to build a game in the app). fake = fast diagnostic build.'
         type: choice
@@ -156,13 +167,24 @@ jobs:
           set -euo pipefail
           chmod +x gradlew
           ARGS=(-PnxApp="${{ inputs.app_suffix }}" -PnxGames="${{ inputs.nx_games }}")
+          if [ -n "${{ inputs.app_id_suffix }}" ]; then
+            ARGS+=(-PnxAppId="${{ inputs.app_id_suffix }}")
+          fi
           if [ "${{ inputs.pack_engine }}" = "real" ]; then
             ARGS+=(-PnxPackStage="/tmp/pack/stage")
           else
             ARGS+=(-PnxPackEngine=fake)
           fi
           echo "gradle ${ARGS[*]} apk"
-          ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx6g "${ARGS[@]}" apk
+          # Maven Central / plugins.gradle.org rate-limit GitHub's shared runner IPs with HTTP 429,
+          # which kills dependency resolution. Retry a few times before giving up.
+          ok=0
+          for i in 1 2 3 4; do
+            if ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx6g "${ARGS[@]}" apk; then ok=1; break; fi
+            echo "gradle attempt $i failed (often a 429 from Maven); sleeping before retry"
+            sleep $((i * 45))
+          done
+          [ "$ok" = "1" ] || { echo "gradle failed after 4 attempts"; exit 1; }
           ls -la out/
 
       # The gradle `apk` task produces an UNSIGNED apk (no META-INF signature entries at all),
